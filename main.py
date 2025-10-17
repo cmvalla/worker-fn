@@ -124,7 +124,7 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
     """Inserts or updates entities and relationships in Spanner."""
 
     def _upsert_data(transaction):
-        entity_columns = ("Eid", "Type", "Summary", "Properties")
+        entity_columns = ("EntityId", "Type", "Summary", "Properties")
         entity_values = []
         for entity in entities:
             properties = entity.get("properties", {})
@@ -144,7 +144,7 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                 values=entity_values,
             )
 
-        relationship_columns = ("Rid", "SourceEid", "TargetEid", "Type", "Summary", "Properties", "Embedding", "cluster_embedding")
+        relationship_columns = ("Rid", "SourceEntityId", "TargetEntityId", "Type", "Summary", "Properties", "Embedding", "cluster_embedding")
         relationship_values = []
         for rel in relationships:
             source_eid = rel.get("source")
