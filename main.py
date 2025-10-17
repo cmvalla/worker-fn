@@ -144,7 +144,7 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                 values=entity_values,
             )
 
-        relationship_columns = ("Rid", "SourceEntityId", "TargetEntityId", "Type", "Summary", "Properties", "Embedding", "cluster_embedding")
+        relationship_columns = ("SourceEntityId", "TargetEntityId", "Type", "Summary", "Properties", "Embedding", "cluster_embedding")
         relationship_values = []
         for rel in relationships:
             source_eid = rel.get("source")
@@ -154,11 +154,6 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                 logging.warning(f"Skipping relationship due to missing source or target: {rel}")
                 continue
 
-            rel_id = rel.get("id")
-            if not rel_id:
-                rel_id = str(uuid.uuid4())
-                logging.warning(f"Relationship object missing 'id', generating a new one: {rel_id}")
-
             properties = rel.get("properties", {})
             summary = properties.pop("description", None)
             embedding = rel.get("embedding")
@@ -166,7 +161,6 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
 
             relationship_values.append(
                 (
-                    rel_id,
                     source_eid,
                     target_eid,
                     rel["type"],
