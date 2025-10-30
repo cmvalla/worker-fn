@@ -1,26 +1,45 @@
-
 import os
 import re
 import json
 import logging
 import time
 import random
-import igraph as ig
-import pickle
+import uuid
+import datetime
 import google.cloud.logging
 from google.cloud.logging.handlers import CloudLoggingHandler
 from langchain_google_vertexai.chat_models import ChatVertexAI
 from langchain_core.prompts import ChatPromptTemplate
 from google.cloud import pubsub_v1, storage
+from google.cloud.spanner_v1 import Client as SpannerClient
+from google.cloud.spanner_v1.database import Database
 import google.auth
 import functions_framework
+import pickle
+import igraph as ig
 from typing import Any, Dict, Optional, List, TypedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from google.cloud.spanner_v1.keyset import KeySet
 
 from langgraph.graph import StateGraph, END
 
 from .config import Config
 from .llm_operations import LLMOperations
+
+def get_chunk_content(database: Database, document_id: str, version_id: int, chapter_id: str, chunk_id: str) -> Optional[str]:
+    """Fetches the content of a specific chunk from the TextChunks table."""
+    with database.snapshot() as snapshot:
+        keyset = KeySet(keys=[[document_id, version_id, chapter_id, chunk_id]])
+        result = snapshot.read(
+            table="TextChunks",
+            columns=["Content"],
+            keyset=keyset,
+            limit=1
+        )
+        row = next(iter(result), None)
+        if row:
+            return row[0]
+        return None
 
 # --- Basic Setup ---
 # Setup structured logging for Google Cloud Logging
@@ -35,22 +54,25 @@ else:
 # --- Prompts ---
 EXTRACTION_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
-     """
+     '''
 From the text below, extract entities and their relationships with extreme detail and verbosity. Your goal is to create a rich and comprehensive knowledge graph.
 
 {previous_context}
 
 **CRITICAL INSTRUCTIONS:**
-1.  **Descriptive IDs:** You MUST create descriptive, human-readable IDs for all entities and relationships. For example, `person-john-doe`. You MUST NOT use generic, sequential IDs like `e1`, `e2`.
-2.  **JSON Output:** Respond ONLY with a single, valid JSON object with two keys: "entities" and "relationships".
+1.  **Entity Consolidation:** Identify when multiple phrases in the text refer to the same real-world entity. Create a single entity for them.
+2.  **Descriptive IDs:** You MUST create descriptive, human-readable IDs for all entities and relationships. For example, `person-john-doe`. You MUST NOT use generic, sequential IDs like `e1`, `e2`.
+3.  **JSON Output:** Respond ONLY with a single, valid JSON object with two keys: "entities" and "relationships".
 
 **Instructions for Extraction:**
 
 **entities:**
-- **id:** CRITICAL: Create a unique, descriptive, human-readable id. DO NOT use generic IDs like `e1`, `e2`.
+- **id:** CRITICAL: Create a unique, descriptive, human-readable id. Use the canonical name for the ID. DO NOT use generic IDs like `e1`, `e2`.
 - **type:** Assign a specific type (e.g., Person, Organization, Product).
 - **properties:** Extract a comprehensive set of key-value pairs.
-  - 'name': Must retain the original language from the text.
+  - 'name': A synthetic, canonical, and concise name for the entity (e.g., "Red Riding Hood", "The Wolf").
+  - 'text_reference': The exact phrase from the text that refers to this entity.
+  - 'aliases': A list of other names or phrases from the text that also refer to this same entity (e.g., ["the girl", "the child"])
   - 'description': Provide a detailed description in English.
 
 **relationships:**
@@ -60,27 +82,27 @@ From the text below, extract entities and their relationships with extreme detai
 - **type:** Assign a descriptive type (e.g., WORKS_FOR, INVESTED_IN).
 - **properties:**
   - 'confidence': A float score between 0.0 and 1.0.
-  - 'description': A detailed explanation of the relationship.
-"""),
+  - 'description': A detailed explanation of the relationship. Summarize the meaning of the text that maps to the relationship itself, and add parts that enrich and complete the meaning.
+'''),
     ("user",
-     """TEXT:
+     '''TEXT:
 ---
 {text_chunk}
 ---
 
 JSON:
-""")
+''')
 ])
 
 SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "Summarize the following text in one concise sentence:"),
-    ("user", """TEXT:
+    ("user", '''TEXT:
 ---
 {text_chunk}
 ---
 
 Summary:
-""")
+''')
 ])
 
 # --- Utility Functions ---
@@ -117,31 +139,91 @@ def extract_json_from_response(text: str) -> Dict[str, Any]:
 
     return extracted_data
 
-def create_igraph_from_extracted_data(extracted_data: Dict[str, Any]) -> ig.Graph:
-    graph = ig.Graph()
-    entity_id_to_vertex_index: Dict[str, int] = {}
-    for entity in extracted_data.get("entities", []):
-        vertex = graph.add_vertex(name=entity["id"])
-        for prop_key, prop_value in entity.get("properties", {}).items():
-            vertex[prop_key] = prop_value
-        vertex["type"] = entity["type"]
-        if "embedding" in entity:
-            vertex["embedding"] = entity["embedding"]
-        if "cluster_embedding" in entity:
-            vertex["cluster_embedding"] = entity["cluster_embedding"]
-        entity_id_to_vertex_index[entity["id"]] = vertex.index
+def upsert_data(database: Database, entities: List[Dict[str, Any]], relationships: List[Dict[str, Any]], chunk_entity_links: List[tuple], batch_id: str):
+    """Inserts or updates entities and relationships in Spanner."""
 
-    for rel in extracted_data.get("relationships", []):
-        source_id = rel.get("source")
-        target_id = rel.get("target")
-        if source_id in entity_id_to_vertex_index and target_id in entity_id_to_vertex_index:
-            edge = graph.add_edge(entity_id_to_vertex_index[source_id], entity_id_to_vertex_index[target_id])
-            for prop_key, prop_value in rel.get("properties", {}).items():
-                edge[prop_key] = prop_value
-            edge["type"] = rel["type"]
-        else:
-            logging.warning(f"Skipping relationship due to missing source or target entity: {rel}")
-    return graph
+    def _upsert_data(transaction):
+        entity_columns = ("EntityId", "Name", "Type", "Summary", "Properties", "batch_id")
+        entity_values = []
+        for entity in entities:
+            properties = entity.get("properties", {})
+            summary = properties.pop("description", None)
+            name = entity.get("name")
+            entity_values.append(
+                (
+                    entity["id"],
+                    name,
+                    entity["type"],
+                    summary,
+                    json.dumps(properties),
+                    batch_id,
+                )
+            )
+        if entity_values:
+            transaction.insert_or_update(
+                "Entities",
+                columns=entity_columns,
+                values=entity_values,
+            )
+
+        relationship_columns = ("SourceEid", "TargetEid", "Type", "Summary", "Properties", "Embedding", "cluster_embedding", "batch_id")
+        relationship_values = []
+        for rel in relationships:
+            source_eid = rel.get("source")
+            target_eid = rel.get("target")
+
+            if not source_eid or not target_eid:
+                logging.warning(f"Skipping relationship due to missing source or target: {rel}")
+                continue
+
+            properties = rel.get("properties", {})
+            summary = properties.pop("description", None)
+            embedding = rel.get("embedding")
+            cluster_embedding = rel.get("cluster_embedding")
+
+            relationship_values.append(
+                (
+                    source_eid,
+                    target_eid,
+                    rel["type"],
+                    summary,
+                    json.dumps(properties),
+                    embedding,
+                    cluster_embedding,
+                    batch_id,
+                )
+            )
+        if relationship_values:
+            transaction.insert_or_update(
+                "Relationships",
+                columns=relationship_columns,
+                values=relationship_values,
+            )
+
+        chunk_entity_link_columns = ("DocumentId", "VersionId", "ChapterId", "ChunkId", "EntityId")
+        if chunk_entity_links:
+            transaction.insert(
+                "ChunkEntityLinks",
+                columns=chunk_entity_link_columns,
+                values=chunk_entity_links,
+            )
+
+    database.run_in_transaction(_upsert_data)
+    logging.info(f"Upserted {len(entities)} entities and {len(relationships)} relationships into Spanner.")
+
+def insert_processed_chunk(database: Database, batch_id: str, chunk_id: str):
+    """Inserts a record into the ProcessedChunks table."""
+
+    def _insert_processed_chunk_in_transaction(transaction):
+        transaction.insert(
+            "ProcessedChunks",
+            columns=["batch_id", "ChunkId"],
+            values=[[batch_id, chunk_id]],
+        )
+
+    database.run_in_transaction(_insert_processed_chunk_in_transaction)
+    logging.info(f"Inserted processed chunk record for batch {batch_id}, chunk {chunk_id}.")
+
 
 # --- LangGraph State Definition ---
 
@@ -155,17 +237,15 @@ class GraphState(TypedDict):
     sentences: List[str]
     sentence_results: List[Dict[str, Any]]
     merged_data: Dict[str, Any]
-    gcs_path: str
     
     # Clients and Config
     llm_json: ChatVertexAI
     llm_text: ChatVertexAI
     llm_ops: LLMOperations
-    storage_client: storage.Client
-    publisher_client: pubsub_v1.PublisherClient
+    spanner_client: SpannerClient
     gcp_project: str
-    consolidation_topic: str
-    graph_data_bucket_name: str
+    spanner_instance_id: str
+    spanner_database_id: str
 
 # --- LangGraph Node Definitions ---
 
@@ -201,8 +281,8 @@ def extraction_mapper(sentence_and_state: tuple[str, GraphState]) -> Dict[str, A
             logging.warning(f"Failed to get valid JSON for sentence on attempt {attempt + 1}/{max_retries}: {e}.")
             if attempt < max_retries - 1:
                 invalid_output = llm_response.content if 'llm_response' in locals() else "N/A"
-                sanitized_error = str(e).replace("{", "").replace("}", "")
-                sanitized_output = str(invalid_output).replace("{", "").replace("}", "")
+                sanitized_error = str(e).replace('{', '').replace('}', '')
+                sanitized_output = str(invalid_output).replace('{', '').replace('}', '')
                 
                 correction_message = (
                     "The previous JSON output was invalid. "
@@ -250,30 +330,64 @@ def merge_results_node(state: GraphState) -> Dict[str, Any]:
     logging.info("Node: merge_results_node")
     
     merged_data = {"entities": [], "relationships": []}
-    entity_map = {} # Map entity_id to the actual entity object
+    entity_map = {} # Map descriptive_id to a new entity object with a uuid
+    descriptive_to_uuid = {} # Map descriptive_id to uuid
 
     for result in state["sentence_results"]:
         for entity in result.get("entities", []):
-            entity_id = entity.get("id")
-            if not entity_id:
+            descriptive_id = entity.get("id")
+            if not descriptive_id:
                 logging.warning(f"Skipping entity due to missing 'id' key during merge: {entity}")
                 continue
 
-            if entity_id in entity_map:
-                # Duplicate ID found, merge properties
-                existing_entity = entity_map[entity_id]
-                existing_entity["properties"].update(entity.get("properties", {}))
-                # Optionally, merge embeddings or other fields if needed
-                # For now, we'll just update properties
+            if descriptive_id in entity_map:
+                # Duplicate descriptive ID found, merge properties and aliases
+                existing_entity = entity_map[descriptive_id]
+                new_properties = entity.get("properties", {})
+                existing_entity["properties"].update(new_properties)
+
+                # Merge aliases
+                existing_aliases = set(existing_entity["properties"].get("aliases", []))
+                new_aliases = set(new_properties.get("aliases", []))
+                if "text_reference" in new_properties:
+                    existing_aliases.add(new_properties["text_reference"])
+                
+                existing_entity["properties"]["aliases"] = sorted(list(existing_aliases.union(new_aliases)))
+
             else:
-                # New entity, add it
-                entity_map[entity_id] = entity
-                merged_data["entities"].append(entity)
+                # New entity, create a new entity object with a uuid
+                new_uuid = str(uuid.uuid4())
+                new_entity = {
+                    "id": new_uuid,
+                    "name": descriptive_id,
+                    "type": entity.get("type"),
+                    "properties": entity.get("properties", {})
+                }
+                entity_map[descriptive_id] = new_entity
+                descriptive_to_uuid[descriptive_id] = new_uuid
+                merged_data["entities"].append(new_entity)
         
-        # Relationships are simply extended, assuming they are unique by (source, target, type)
-        # If relationships can have duplicate IDs, a similar merge logic would be needed.
-        merged_data["relationships"].extend(result.get("relationships", []))
-        
+        for relationship in result.get("relationships", []):
+            source_descriptive_id = relationship.get("source")
+            target_descriptive_id = relationship.get("target")
+
+            if source_descriptive_id in descriptive_to_uuid and target_descriptive_id in descriptive_to_uuid:
+                relationship["source"] = descriptive_to_uuid[source_descriptive_id]
+                relationship["target"] = descriptive_to_uuid[target_descriptive_id]
+                merged_data["relationships"].append(relationship)
+            else:
+                logging.warning(f"Skipping relationship due to missing entity: {relationship}")
+
+    # Post-processing to remove duplicate relationships
+    unique_relationships = []
+    seen_relationships = set()
+    for rel in merged_data["relationships"]:
+        rel_tuple = (rel.get("source"), rel.get("target"), rel.get("type"))
+        if rel_tuple not in seen_relationships:
+            unique_relationships.append(rel)
+            seen_relationships.add(rel_tuple)
+    merged_data["relationships"] = unique_relationships
+
     state["merged_data"] = merged_data
     logging.info(f"Merged results: {len(merged_data['entities'])} entities, {len(merged_data['relationships'])} relationships.")
     return {"merged_data": merged_data}
@@ -290,11 +404,12 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
     batch_id = state["batch_id"]
     chunk_number = state["chunk_number"]
     text_chunk = state["text_chunk"]
-    graph_data_bucket_name = state["graph_data_bucket_name"]
-    storage_client = state["storage_client"]
-    publisher_client = state["publisher_client"]
+    spanner_client = state["spanner_client"]
+    spanner_instance_id = state["spanner_instance_id"]
+    spanner_database_id = state["spanner_database_id"]
     gcp_project = state["gcp_project"]
-    consolidation_topic = state["consolidation_topic"]
+    total_chunks = state["total_chunks"]
+
 
     # Generate summary for the chunk
     summary_chain = SUMMARY_PROMPT | llm_text
@@ -302,9 +417,10 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
     chunk_summary = str(summary_response.content)
 
     # Create "Chunk" and "Community" entities
-    chunk_entity_id = f"chunk-{batch_id}-{chunk_number}"
+    chunk_entity_id = str(uuid.uuid4())
     extracted_data["entities"].append({
         "id": chunk_entity_id,
+        "name": f"chunk-{batch_id}-{chunk_number}",
         "type": "Chunk",
         "properties": {
             "original_text": text_chunk,
@@ -312,17 +428,47 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
             "chunk_number": chunk_number
         }
     })
+    community_entity_id = str(uuid.uuid4())
     extracted_data["entities"].append({
-        "id": f"community-{batch_id}",
+        "id": community_entity_id,
+        "name": f"community-{batch_id}",
         "type": "Community",
         "properties": {
-            "name": f"Community for batch {batch_id}",
             "description": f"Community entity for batch {batch_id}"
         }
     })
 
     # Generate embeddings
     extracted_data = llm_ops.generate_embeddings(extracted_data)
+
+    # Local debug: dump final graph to JSON
+    if os.environ.get("LOCAL_DEBUG", "false").lower() == "true":
+        logging.info("LOCAL_DEBUG is true. Dumping final graph to worker_output.json")
+        try:
+            # Create a copy for modification
+            dump_data = json.loads(json.dumps(extracted_data))
+
+            # Modify embeddings for logging
+            for entity in dump_data.get('entities', []):
+                for key in ['embedding', 'cluster_embedding', 'retrieval_document_embedding']:
+                    if key in entity:
+                        if entity[key] is not None and len(entity[key]) > 0:
+                            entity[key] = "valorizzato"
+                        else:
+                            entity[key] = "non valorizzato"
+            
+            for relationship in dump_data.get('relationships', []):
+                if 'embedding' in relationship:
+                    if relationship['embedding'] is not None and len(relationship['embedding']) > 0:
+                        relationship['embedding'] = "valorizzato"
+                    else:
+                        relationship['embedding'] = "non valorizzato"
+
+            with open("worker_output.json", "w") as f:
+                json.dump(dump_data, f, indent=2)
+            logging.info("Successfully dumped final graph to worker_output.json")
+        except Exception as e:
+            logging.error(f"Failed to dump graph to JSON: {e}", exc_info=True)
 
     if os.environ.get("LOCAL_DEBUG", "false").lower() == "true":
         logging.info("--- Entities (first 5) ---")
@@ -331,6 +477,16 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
         logging.info("--- Relationships (first 5) ---")
         for i, rel in enumerate(extracted_data["relationships"][:5]):
             logging.info(f"  {i+1}. Source: {rel.get('source')}, Target: {rel.get('target')}, Type: {rel.get('type')}, Properties: {rel.get('properties')}")
+
+    # Log the credentials being used
+    try:
+        credentials, project_id = google.auth.default()
+        if hasattr(credentials, 'service_account_email'):
+            logging.info(f"Connecting to Spanner with service account: {credentials.service_account_email}")
+        else:
+            logging.info("Connecting to Spanner with user credentials.")
+    except Exception as e:
+        logging.warning(f"Could not determine credentials: {e}")
 
     # Create relationships to Chunk entity
     for entity in extracted_data["entities"]:
@@ -342,29 +498,48 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
                 "properties": {"weight": 1.0, "description": "Entity is part of this text chunk."}
             })
 
-    # Create and save igraph
-    graph = create_igraph_from_extracted_data(extracted_data)
-    serialized_graph = pickle.dumps(graph)
-    gcs_object_name = f"graph_data/{batch_id}/{chunk_number}_{int(time.time())}.pkl"
-    gcs_path = f"gs://{graph_data_bucket_name}/{gcs_object_name}"
-    bucket = storage_client.bucket(graph_data_bucket_name)
-    blob = bucket.blob(gcs_object_name)
-    blob.upload_from_string(serialized_graph)
-    logging.info(f"Uploaded serialized igraph to {gcs_path}")
+    # Insert data into Spanner
+    instance = spanner_client.instance(spanner_instance_id)
+    database = instance.database(spanner_database_id)
 
-    # Publish to Pub/Sub
-    topic_path = publisher_client.topic_path(gcp_project, consolidation_topic)
-    message_data = json.dumps({
-        "batch_id": batch_id, 
-        "gcs_paths": [gcs_path], 
-        "chunk_number": chunk_number, 
-        "total_chunks": state["total_chunks"]
-    }).encode("utf-8")
-    future = publisher_client.publish(topic_path, data=message_data)
+    document_id = state["request_json"].get("document_id")
+    version_id = state["request_json"].get("version_id")
+    chapter_id = state["request_json"].get("chapter_id")
+    chunk_id = state["request_json"].get("chunk_id")
+
+    chunk_entity_links = []
+    for entity in extracted_data.get("entities", []):
+        entity_id = entity.get("id")
+        if entity_id:
+            chunk_entity_links.append(
+                (document_id, version_id, chapter_id, chunk_id, entity_id)
+            )
+
+    upsert_data(database, extracted_data.get("entities", []), extracted_data.get("relationships", []), chunk_entity_links, batch_id)
+
+    insert_processed_chunk(database, batch_id, chunk_id)
+
+
+
+    # Publish a message to the consolidation topic
+    publisher = pubsub_v1.PublisherClient()
+    topic_path = publisher.topic_path(gcp_project, Config.CONSOLIDATION_TOPIC)
+    
+    message_data = {
+        "batch_id": batch_id,
+        "chunk_number": chunk_number,
+        "total_chunks": total_chunks,
+    }
+    
+    future = publisher.publish(
+        topic_path,
+        data=json.dumps(message_data).encode("utf-8"),
+    )
+    
     future.result()
-    logging.info(f"Published message for chunk {chunk_number} to {topic_path}.")
+    logging.info(f"Published message to {topic_path} for chunk {chunk_number}")
 
-    return {"gcs_path": gcs_path}
+    return {}
 
 
 # --- Graph Definition ---
@@ -394,24 +569,36 @@ def worker(request: Any) -> tuple[str, int]:
             return "Bad Request: Empty body", 400
         request_json = json.loads(data_str)
 
-        text_chunk = request_json.get("chunk")
+        document_id = request_json.get("document_id")
+        version_id = request_json.get("version_id")
+        chapter_id = request_json.get("chapter_id")
+        chunk_id = request_json.get("chunk_id")
         batch_id = request_json.get("batch_id")
         total_chunks = request_json.get("total_chunks")
         chunk_number = request_json.get("chunk_number", 0)
 
-        if not all([text_chunk, batch_id, total_chunks is not None]):
+        if not all([document_id, version_id, chapter_id, chunk_id, batch_id, total_chunks is not None]):
             return "Bad Request: Missing required fields", 400
 
         # 2. Initialize clients and config
         gcp_project = os.environ.get("GOOGLE_CLOUD_PROJECT")
         location = os.environ.get("GCP_LOCATION", "europe-west1")
-        consolidation_topic = os.environ.get("CONSOLIDATION_TOPIC")
-        graph_data_bucket_name = os.environ.get("GRAPH_DATA_BUCKET_NAME")
-        llm_model_name = os.environ.get("LLM_MODEL_NAME", "gemini-1.5-flash")
+        spanner_instance_id = os.environ.get("SPANNER_INSTANCE_ID")
+        spanner_database_id = os.environ.get("SPANNER_DATABASE_ID")
+        llm_model_name = os.environ.get("LLM_MODEL_NAME", "gemini-2.5-flash")
 
-        if not all([gcp_project, consolidation_topic, graph_data_bucket_name]):
+        if not all([gcp_project, spanner_instance_id, spanner_database_id]):
             logging.critical("FATAL: Missing critical environment variables.")
             return "ERROR: Configuration missing", 500
+
+        spanner_client = SpannerClient(project=gcp_project)
+        instance = spanner_client.instance(spanner_instance_id)
+        database = instance.database(spanner_database_id)
+
+        text_chunk = get_chunk_content(database, document_id, version_id, chapter_id, chunk_id)
+        if not text_chunk:
+            logging.error(f"Chunk not found for document_id={document_id}, version_id={version_id}, chapter_id={chapter_id}, chunk_id={chunk_id}")
+            return "Not Found: Chunk not found", 404
 
         llm_json = ChatVertexAI(
             project=Config.GCP_PROJECT,
@@ -428,8 +615,7 @@ def worker(request: Any) -> tuple[str, int]:
             max_output_tokens=2048
         )
         llm_ops = LLMOperations(llm_text)
-        storage_client = storage.Client()
-        publisher_client = pubsub_v1.PublisherClient()
+
 
         # 3. Prepare initial state
         initial_state = {
@@ -441,17 +627,16 @@ def worker(request: Any) -> tuple[str, int]:
             "llm_json": llm_json,
             "llm_text": llm_text,
             "llm_ops": llm_ops,
-            "storage_client": storage_client,
-            "publisher_client": publisher_client,
+            "spanner_client": spanner_client,
             "gcp_project": gcp_project,
-            "consolidation_topic": consolidation_topic,
-            "graph_data_bucket_name": graph_data_bucket_name,
+            "spanner_instance_id": spanner_instance_id,
+            "spanner_database_id": spanner_database_id,
         }
 
         # 4. Invoke the graph
-        final_state = app.invoke(initial_state)
+        app.invoke(initial_state)
 
-        logging.info(f"Worker finished successfully for batch {batch_id}, chunk {chunk_number}. Final GCS path: {final_state.get('gcs_path')}")
+        logging.info(f"Worker finished successfully for batch {batch_id}, chunk {chunk_number}.")
         return "OK", 200
 
     except json.JSONDecodeError as e:

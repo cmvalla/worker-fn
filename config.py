@@ -3,8 +3,6 @@ import os
 
 class Config:
     GCP_PROJECT = os.environ.get("GOOGLE_CLOUD_PROJECT")
-    REDIS_HOST = os.environ.get("REDIS_HOST")
-    REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
     SPANNER_INSTANCE_ID = os.environ.get("SPANNER_INSTANCE_ID")
     SPANNER_DATABASE_ID = os.environ.get("SPANNER_DATABASE_ID")
     LOCATION = os.environ.get("GCP_LOCATION")
@@ -14,3 +12,5 @@ class Config:
     LLM_BATCH_SIZE = int(os.environ.get("LLM_BATCH_SIZE", 10)) # New: Batch size for LLM calls
     LLM_MODEL_NAME = os.environ.get("LLM_MODEL_NAME", "gemini-2.5-pro")
     EMBEDDING_DIMENSION = 768
+    CONSOLIDATION_TOPIC = os.environ.get("CONSOLIDATION_TOPIC")
+    GRAPH_DATA_BUCKET_NAME = os.environ.get("GRAPH_DATA_BUCKET_NAME")
