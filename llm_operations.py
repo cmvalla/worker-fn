@@ -30,16 +30,19 @@ class LLMOperations:
         self.embedding_service_url = Config.EMBEDDING_SERVICE_URL
 
     def generate_embeddings(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Generates embeddings for all entities and communities in batches."""
+        """Generates embeddings for all entities, relationships, and communities in batches."""
         if not self.embedding_service_url:
             raise ValueError("EMBEDDING_SERVICE_URL is not set in Config.")
 
         entities: List[Dict[str, Any]] = data.get("entities", [])
+        relationships: List[Dict[str, Any]] = data.get("relationships", [])
         
         summarization_chain = SUMMARY_PROMPT | self.llm_text
 
-        texts_to_embed_map: Dict[str, str] = {} # Map entity_id to text_to_embed
-        entity_id_to_index: Dict[str, int] = {} # Map entity_id to its original index in entities list
+        # Process entities
+        texts_to_embed_map: Dict[str, str] = {} # Map item_id to text_to_embed
+        item_id_to_index: Dict[str, int] = {} # Map item_id to its original index
+        item_id_to_type: Dict[str, str] = {} # Map item_id to its type (entity or relationship)
 
         for i, entity in enumerate(entities):
             entity_type: str = entity.get('type', '')
@@ -83,17 +86,31 @@ class LLMOperations:
 
             if text_to_embed:
                 texts_to_embed_map[entity_id] = text_to_embed
-                entity_id_to_index[entity_id] = i
+                item_id_to_index[entity_id] = i
+                item_id_to_type[entity_id] = "entity"
             else:
                 logging.warning(f"Skipping embedding for entity {entity_id} because there is no text to embed. Text to embed was: '{text_to_embed}'")
 
+        # Process relationships
+        for i, rel in enumerate(relationships):
+            rel_id = rel.get("id")
+            if not rel_id:
+                rel_id = str(uuid.uuid4())
+                rel["id"] = rel_id
+                logging.warning(f"Relationship object missing 'id', generating a new one: {rel_id}")
+
+            text_to_embed = f"Source: {rel.get('source')}, Target: {rel.get('target')}, Type: {rel.get('type')}, Properties: {json.dumps(rel.get('properties', {}))}"
+            texts_to_embed_map[rel_id] = text_to_embed
+            item_id_to_index[rel_id] = i
+            item_id_to_type[rel_id] = "relationship"
+
         # Batching logic
         batch_size: int = 50 # Define a suitable batch size
-        all_entity_ids: List[str] = list(texts_to_embed_map.keys())
+        all_item_ids: List[str] = list(texts_to_embed_map.keys())
         
-        for i in range(0, len(all_entity_ids), batch_size):
-            batch_entity_ids: List[str] = all_entity_ids[i:i + batch_size]
-            batch_texts: List[str] = [texts_to_embed_map[eid] for eid in batch_entity_ids]
+        for i in range(0, len(all_item_ids), batch_size):
+            batch_item_ids: List[str] = all_item_ids[i:i + batch_size]
+            batch_texts: List[str] = [texts_to_embed_map[iid] for iid in batch_item_ids]
             
             # Explicitly get an ID token for the Cloud Run service
             auth_req = google.auth.transport.requests.Request()
@@ -115,20 +132,26 @@ class LLMOperations:
                 semantic_search_embeddings: List[List[float]] = embeddings_response.get("embeddings", {}).get("semantic_search", [])
                 clustering_embeddings: List[List[float]] = embeddings_response.get("embeddings", {}).get("clustering", [])
 
-                for j, entity_id in enumerate(batch_entity_ids):
-                    original_index = entity_id_to_index[entity_id]
+                for j, item_id in enumerate(batch_item_ids):
+                    original_index = item_id_to_index[item_id]
+                    item_type = item_id_to_type[item_id]
                     
+                    if item_type == "entity":
+                        target_list = entities
+                    else:
+                        target_list = relationships
+
                     # Assign semantic_search embedding
                     if j < len(semantic_search_embeddings):
-                        entities[original_index]['embedding'] = semantic_search_embeddings[j]
+                        target_list[original_index]['embedding'] = semantic_search_embeddings[j]
                     else:
-                        logging.warning(f"Semantic search embedding not found for entity {entity_id}.")
+                        logging.warning(f"Semantic search embedding not found for {item_type} {item_id}.")
 
                     # Assign clustering embedding
                     if j < len(clustering_embeddings):
-                        entities[original_index]['cluster_embedding'] = clustering_embeddings[j]
+                        target_list[original_index]['cluster_embedding'] = clustering_embeddings[j]
                     else:
-                        logging.warning(f"Clustering embedding not found for entity {entity_id}.")
+                        logging.warning(f"Clustering embedding not found for {item_type} {item_id}.")
             except requests.exceptions.RequestException as e:
                 logging.error(f"Error calling embedding service for batch: {e}")
                 

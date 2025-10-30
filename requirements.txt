@@ -8,3 +8,4 @@ langgraph
 python-igraph
 pytest
 matplotlib
+google-cloud-spanner

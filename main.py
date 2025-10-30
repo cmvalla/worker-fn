@@ -5,6 +5,7 @@ import logging
 import time
 import random
 import uuid
+import datetime
 import google.cloud.logging
 from google.cloud.logging.handlers import CloudLoggingHandler
 from langchain_google_vertexai.chat_models import ChatVertexAI
@@ -14,13 +15,31 @@ from google.cloud.spanner_v1 import Client as SpannerClient
 from google.cloud.spanner_v1.database import Database
 import google.auth
 import functions_framework
+import pickle
+import igraph as ig
 from typing import Any, Dict, Optional, List, TypedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from google.cloud.spanner_v1.keyset import KeySet
 
 from langgraph.graph import StateGraph, END
 
 from .config import Config
 from .llm_operations import LLMOperations
+
+def get_chunk_content(database: Database, document_id: str, version_id: int, chapter_id: str, chunk_id: str) -> Optional[str]:
+    """Fetches the content of a specific chunk from the TextChunks table."""
+    with database.snapshot() as snapshot:
+        keyset = KeySet(keys=[[document_id, version_id, chapter_id, chunk_id]])
+        result = snapshot.read(
+            table="TextChunks",
+            columns=["Content"],
+            keyset=keyset,
+            limit=1
+        )
+        row = next(iter(result), None)
+        if row:
+            return row[0]
+        return None
 
 # --- Basic Setup ---
 # Setup structured logging for Google Cloud Logging
@@ -120,21 +139,24 @@ def extract_json_from_response(text: str) -> Dict[str, Any]:
 
     return extracted_data
 
-def upsert_data(database: Database, entities: List[Dict[str, Any]], relationships: List[Dict[str, Any]]):
+def upsert_data(database: Database, entities: List[Dict[str, Any]], relationships: List[Dict[str, Any]], chunk_entity_links: List[tuple], batch_id: str):
     """Inserts or updates entities and relationships in Spanner."""
 
     def _upsert_data(transaction):
-        entity_columns = ("EntityId", "Type", "Summary", "Properties")
+        entity_columns = ("EntityId", "Name", "Type", "Summary", "Properties", "batch_id")
         entity_values = []
         for entity in entities:
             properties = entity.get("properties", {})
             summary = properties.pop("description", None)
+            name = entity.get("name")
             entity_values.append(
                 (
                     entity["id"],
+                    name,
                     entity["type"],
                     summary,
                     json.dumps(properties),
+                    batch_id,
                 )
             )
         if entity_values:
@@ -144,7 +166,7 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                 values=entity_values,
             )
 
-        relationship_columns = ("SourceEntityId", "TargetEntityId", "Type", "Summary", "Properties", "Embedding", "cluster_embedding")
+        relationship_columns = ("SourceEid", "TargetEid", "Type", "Summary", "Properties", "Embedding", "cluster_embedding", "batch_id")
         relationship_values = []
         for rel in relationships:
             source_eid = rel.get("source")
@@ -168,6 +190,7 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                     json.dumps(properties),
                     embedding,
                     cluster_embedding,
+                    batch_id,
                 )
             )
         if relationship_values:
@@ -177,8 +200,29 @@ def upsert_data(database: Database, entities: List[Dict[str, Any]], relationship
                 values=relationship_values,
             )
 
+        chunk_entity_link_columns = ("DocumentId", "VersionId", "ChapterId", "ChunkId", "EntityId")
+        if chunk_entity_links:
+            transaction.insert(
+                "ChunkEntityLinks",
+                columns=chunk_entity_link_columns,
+                values=chunk_entity_links,
+            )
+
     database.run_in_transaction(_upsert_data)
     logging.info(f"Upserted {len(entities)} entities and {len(relationships)} relationships into Spanner.")
+
+def insert_processed_chunk(database: Database, batch_id: str, chunk_id: str):
+    """Inserts a record into the ProcessedChunks table."""
+
+    def _insert_processed_chunk_in_transaction(transaction):
+        transaction.insert(
+            "ProcessedChunks",
+            columns=["batch_id", "ChunkId"],
+            values=[[batch_id, chunk_id]],
+        )
+
+    database.run_in_transaction(_insert_processed_chunk_in_transaction)
+    logging.info(f"Inserted processed chunk record for batch {batch_id}, chunk {chunk_id}.")
 
 
 # --- LangGraph State Definition ---
@@ -286,18 +330,19 @@ def merge_results_node(state: GraphState) -> Dict[str, Any]:
     logging.info("Node: merge_results_node")
     
     merged_data = {"entities": [], "relationships": []}
-    entity_map = {} # Map entity_id to the actual entity object
+    entity_map = {} # Map descriptive_id to a new entity object with a uuid
+    descriptive_to_uuid = {} # Map descriptive_id to uuid
 
     for result in state["sentence_results"]:
         for entity in result.get("entities", []):
-            entity_id = entity.get("id")
-            if not entity_id:
+            descriptive_id = entity.get("id")
+            if not descriptive_id:
                 logging.warning(f"Skipping entity due to missing 'id' key during merge: {entity}")
                 continue
 
-            if entity_id in entity_map:
-                # Duplicate ID found, merge properties and aliases
-                existing_entity = entity_map[entity_id]
+            if descriptive_id in entity_map:
+                # Duplicate descriptive ID found, merge properties and aliases
+                existing_entity = entity_map[descriptive_id]
                 new_properties = entity.get("properties", {})
                 existing_entity["properties"].update(new_properties)
 
@@ -310,14 +355,30 @@ def merge_results_node(state: GraphState) -> Dict[str, Any]:
                 existing_entity["properties"]["aliases"] = sorted(list(existing_aliases.union(new_aliases)))
 
             else:
-                # New entity, add it
-                entity_map[entity_id] = entity
-                merged_data["entities"].append(entity)
+                # New entity, create a new entity object with a uuid
+                new_uuid = str(uuid.uuid4())
+                new_entity = {
+                    "id": new_uuid,
+                    "name": descriptive_id,
+                    "type": entity.get("type"),
+                    "properties": entity.get("properties", {})
+                }
+                entity_map[descriptive_id] = new_entity
+                descriptive_to_uuid[descriptive_id] = new_uuid
+                merged_data["entities"].append(new_entity)
         
-        merged_data["relationships"].extend(result.get("relationships", []))
-        
+        for relationship in result.get("relationships", []):
+            source_descriptive_id = relationship.get("source")
+            target_descriptive_id = relationship.get("target")
+
+            if source_descriptive_id in descriptive_to_uuid and target_descriptive_id in descriptive_to_uuid:
+                relationship["source"] = descriptive_to_uuid[source_descriptive_id]
+                relationship["target"] = descriptive_to_uuid[target_descriptive_id]
+                merged_data["relationships"].append(relationship)
+            else:
+                logging.warning(f"Skipping relationship due to missing entity: {relationship}")
+
     # Post-processing to remove duplicate relationships
-    # This is a simple approach; a more robust one would consider properties
     unique_relationships = []
     seen_relationships = set()
     for rel in merged_data["relationships"]:
@@ -346,6 +407,8 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
     spanner_client = state["spanner_client"]
     spanner_instance_id = state["spanner_instance_id"]
     spanner_database_id = state["spanner_database_id"]
+    gcp_project = state["gcp_project"]
+    total_chunks = state["total_chunks"]
 
 
     # Generate summary for the chunk
@@ -354,9 +417,10 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
     chunk_summary = str(summary_response.content)
 
     # Create "Chunk" and "Community" entities
-    chunk_entity_id = f"chunk-{batch_id}-{chunk_number}"
+    chunk_entity_id = str(uuid.uuid4())
     extracted_data["entities"].append({
         "id": chunk_entity_id,
+        "name": f"chunk-{batch_id}-{chunk_number}",
         "type": "Chunk",
         "properties": {
             "original_text": text_chunk,
@@ -364,11 +428,12 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
             "chunk_number": chunk_number
         }
     })
+    community_entity_id = str(uuid.uuid4())
     extracted_data["entities"].append({
-        "id": f"community-{batch_id}",
+        "id": community_entity_id,
+        "name": f"community-{batch_id}",
         "type": "Community",
         "properties": {
-            "name": f"Community for batch {batch_id}",
             "description": f"Community entity for batch {batch_id}"
         }
     })
@@ -436,7 +501,43 @@ def final_processing_node(state: GraphState) -> Dict[str, Any]:
     # Insert data into Spanner
     instance = spanner_client.instance(spanner_instance_id)
     database = instance.database(spanner_database_id)
-    upsert_data(database, extracted_data.get("entities", []), extracted_data.get("relationships", []))
+
+    document_id = state["request_json"].get("document_id")
+    version_id = state["request_json"].get("version_id")
+    chapter_id = state["request_json"].get("chapter_id")
+    chunk_id = state["request_json"].get("chunk_id")
+
+    chunk_entity_links = []
+    for entity in extracted_data.get("entities", []):
+        entity_id = entity.get("id")
+        if entity_id:
+            chunk_entity_links.append(
+                (document_id, version_id, chapter_id, chunk_id, entity_id)
+            )
+
+    upsert_data(database, extracted_data.get("entities", []), extracted_data.get("relationships", []), chunk_entity_links, batch_id)
+
+    insert_processed_chunk(database, batch_id, chunk_id)
+
+
+
+    # Publish a message to the consolidation topic
+    publisher = pubsub_v1.PublisherClient()
+    topic_path = publisher.topic_path(gcp_project, Config.CONSOLIDATION_TOPIC)
+    
+    message_data = {
+        "batch_id": batch_id,
+        "chunk_number": chunk_number,
+        "total_chunks": total_chunks,
+    }
+    
+    future = publisher.publish(
+        topic_path,
+        data=json.dumps(message_data).encode("utf-8"),
+    )
+    
+    future.result()
+    logging.info(f"Published message to {topic_path} for chunk {chunk_number}")
 
     return {}
 
@@ -468,12 +569,15 @@ def worker(request: Any) -> tuple[str, int]:
             return "Bad Request: Empty body", 400
         request_json = json.loads(data_str)
 
-        text_chunk = request_json.get("chunk")
+        document_id = request_json.get("document_id")
+        version_id = request_json.get("version_id")
+        chapter_id = request_json.get("chapter_id")
+        chunk_id = request_json.get("chunk_id")
         batch_id = request_json.get("batch_id")
         total_chunks = request_json.get("total_chunks")
         chunk_number = request_json.get("chunk_number", 0)
 
-        if not all([text_chunk, batch_id, total_chunks is not None]):
+        if not all([document_id, version_id, chapter_id, chunk_id, batch_id, total_chunks is not None]):
             return "Bad Request: Missing required fields", 400
 
         # 2. Initialize clients and config
@@ -481,11 +585,20 @@ def worker(request: Any) -> tuple[str, int]:
         location = os.environ.get("GCP_LOCATION", "europe-west1")
         spanner_instance_id = os.environ.get("SPANNER_INSTANCE_ID")
         spanner_database_id = os.environ.get("SPANNER_DATABASE_ID")
-        llm_model_name = os.environ.get("LLM_MODEL_NAME", "gemini-1.5-flash")
+        llm_model_name = os.environ.get("LLM_MODEL_NAME", "gemini-2.5-flash")
 
         if not all([gcp_project, spanner_instance_id, spanner_database_id]):
             logging.critical("FATAL: Missing critical environment variables.")
             return "ERROR: Configuration missing", 500
+
+        spanner_client = SpannerClient(project=gcp_project)
+        instance = spanner_client.instance(spanner_instance_id)
+        database = instance.database(spanner_database_id)
+
+        text_chunk = get_chunk_content(database, document_id, version_id, chapter_id, chunk_id)
+        if not text_chunk:
+            logging.error(f"Chunk not found for document_id={document_id}, version_id={version_id}, chapter_id={chapter_id}, chunk_id={chunk_id}")
+            return "Not Found: Chunk not found", 404
 
         llm_json = ChatVertexAI(
             project=Config.GCP_PROJECT,
@@ -502,7 +615,6 @@ def worker(request: Any) -> tuple[str, int]:
             max_output_tokens=2048
         )
         llm_ops = LLMOperations(llm_text)
-        spanner_client = SpannerClient(project=gcp_project)
 
 
         # 3. Prepare initial state
